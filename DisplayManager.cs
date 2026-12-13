@@ -270,7 +270,6 @@ public static class DisplayManager
 
         var result = new Dictionary<string, MonitorSnapshot>(StringComparer.OrdinalIgnoreCase);
 
-        // First collect active monitors
         foreach (var path in activePaths)
         {
             if (!path.targetInfo.targetAvailable) continue;
@@ -304,7 +303,6 @@ public static class DisplayManager
             };
         }
 
-        // Then add available but inactive monitors
         foreach (var path in allPaths)
         {
             if (!path.targetInfo.targetAvailable) continue;
@@ -366,17 +364,14 @@ public static class DisplayManager
                 return (true, "Applied successfully.");
             }
 
-            // Stage 1: Enable target monitors (keep currently active ones too if possible, or just enable targets)
             onStage?.Invoke("Stage 1/3: Activating target monitors...");
             ApplyTopology(targetMonitors, applyPositions: false, onlyEnableTargets: true);
             await Task.Delay(stageDelayMs);
 
-            // Stage 2: Disable monitors not in preset
             onStage?.Invoke("Stage 2/3: Disabling unused monitors...");
             ApplyTopology(targetMonitors, applyPositions: false, onlyEnableTargets: false);
             await Task.Delay(stageDelayMs);
 
-            // Stage 3: Apply exact positions, resolutions & primary monitor
             onStage?.Invoke("Stage 3/3: Applying positions, resolutions, and primary display...");
             ApplyTopology(targetMonitors, applyPositions: true, onlyEnableTargets: false);
 
@@ -400,7 +395,6 @@ public static class DisplayManager
             activeKeys.Add(string.IsNullOrEmpty(p) ? $"{ap.targetInfo.id}:{n}" : p);
         }
 
-        // Pick one best path per physical target
         var chosenPaths = new List<DISPLAYCONFIG_PATH_INFO>();
         var usedSources = new HashSet<(uint low, int high, uint sourceId)>();
         var seenTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -441,7 +435,7 @@ public static class DisplayManager
         var modeList = new List<DISPLAYCONFIG_MODE_INFO>();
         if (applyPositions)
         {
-            // Normalize primary so primary is at (0, 0)
+
             var primary = targetMonitors.FirstOrDefault(m => m.Enabled && m.IsPrimary)
                           ?? targetMonitors.First(m => m.Enabled);
             int offsetX = primary.PosX;
@@ -463,7 +457,7 @@ public static class DisplayManager
                     {
                         width = match.Width,
                         height = match.Height,
-                        pixelFormat = 4, // DISPLAYCONFIG_PIXELFORMAT_32BPP
+                        pixelFormat = 4,
                         position = new POINTL
                         {
                             x = match.PosX - offsetX,
@@ -487,7 +481,7 @@ public static class DisplayManager
         int err = SetDisplayConfig((uint)pathArray.Length, pathArray, (uint)(modeArray?.Length ?? 0), modeArray, flags);
         if (err == 87 && modeArray != null)
         {
-            // Fallback: let Windows choose modes automatically if supplied source modes were rejected
+
             for (int i = 0; i < pathArray.Length; i++)
             {
                 pathArray[i].sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;

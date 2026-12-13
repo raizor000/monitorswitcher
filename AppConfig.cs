@@ -44,7 +44,7 @@ public sealed class AppConfig
         }
         catch
         {
-            // Fallback to default config if corrupted
+
         }
         return new AppConfig();
     }

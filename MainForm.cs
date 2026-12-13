@@ -10,37 +10,53 @@ public sealed class MainForm : Form
     private readonly ContextMenuStrip _trayMenu;
     private bool _allowExit;
     private bool _isApplying;
+    private bool _loadingEditor;
+    private bool _suppressSettingsEvents;
 
-    // UI Controls
-    private GroupBox _grpMonitors = null!;
-    private GroupBox _grpPresets = null!;
-    private GroupBox _grpEditor = null!;
-    private GroupBox _grpSettings = null!;
-    private ListView _lvMonitors = null!;
-    private Button _btnRefreshMonitors = null!;
-    private ListBox _lbPresets = null!;
-    private Button _btnCapture = null!;
-    private Button _btnApply = null!;
-    private Button _btnDelete = null!;
+    private readonly List<CardPanel> _inputWrappers = new();
+    private readonly List<(Control Control, bool Combo)> _nativeThemed = new();
+    private readonly List<Label> _mutedLabels = new();
+    private readonly List<Label> _titleLabels = new();
+
+    private TableLayoutPanel _root = null!;
+    private TableLayoutPanel _content = null!;
+    private CardPanel _sidebar = null!;
+    private CardPanel _cardMonitors = null!;
+    private CardPanel _cardEditor = null!;
+    private CardPanel _cardSettings = null!;
+
+    private Label _lblBrand = null!;
+    private Label _titlePresets = null!;
+    private Label _titleMonitors = null!;
+    private Label _titleEditor = null!;
+    private Label _titleSettings = null!;
     private Label _lblName = null!;
     private Label _lblHotkey = null!;
     private Label _lblPrimary = null!;
     private Label _lblEnabledMonitors = null!;
+    private Label _lblLanguage = null!;
+    private Label _lblTheme = null!;
+    private Label _lblStatus = null!;
+
+    private MonitorListView _lvMonitors = null!;
+    private PresetListBox _lbPresets = null!;
+    private ModernButton _btnRefreshMonitors = null!;
+    private ModernButton _btnCapture = null!;
+    private ModernButton _btnApply = null!;
+    private ModernButton _btnDelete = null!;
+    private ModernButton _btnClearHk = null!;
+    private ModernButton _btnSavePreset = null!;
     private TextBox _txtPresetName = null!;
     private TextBox _txtHotkey = null!;
-    private Button _btnClearHk = null!;
-    private CheckedListBox _clbPresetMonitors = null!;
     private ComboBox _cmbPrimaryMonitor = null!;
-    private Button _btnSavePreset = null!;
-    private CheckBox _chkStagedApply = null!;
-    private NumericUpDown _numStageDelay = null!;
-    private CheckBox _chkConfirmKeep = null!;
-    private CheckBox _chkAutostart = null!;
-    private Label _lblLanguage = null!;
+    private FlowLayoutPanel _flowMonitorToggles = null!;
+    private LayoutPreview _preview = null!;
+    private ToggleSwitch _chkStagedApply = null!;
+    private ToggleSwitch _chkConfirmKeep = null!;
+    private ToggleSwitch _chkAutostart = null!;
+    private Stepper _numStageDelay = null!;
     private ComboBox _cmbLanguage = null!;
-    private Label _lblTheme = null!;
     private ComboBox _cmbTheme = null!;
-    private Label _lblStatus = null!;
 
     private uint _pendingModifiers;
     private uint _pendingKey;
@@ -53,7 +69,12 @@ public sealed class MainForm : Form
         _hotkeyManager = new HotkeyManager();
         _hotkeyManager.HotkeyPressed += OnHotkeyPressed;
 
-        _trayMenu = new ContextMenuStrip();
+        _trayMenu = new ContextMenuStrip
+        {
+            Renderer = new ModernMenuRenderer(),
+            Font = Theme.UiFont(9.5f),
+            ShowImageMargin = true
+        };
         _trayIcon = new NotifyIcon
         {
             Icon = CreateMonitorIcon(),
@@ -62,6 +83,8 @@ public sealed class MainForm : Form
             Visible = true
         };
         _trayIcon.DoubleClick += (_, _) => ShowMainWindow();
+
+        Theme.Set(_config.Theme != "light");
 
         InitializeUI();
         ApplyLocalization();
@@ -81,97 +104,251 @@ public sealed class MainForm : Form
 
     private string T(string key) => Localization.T(_config.Language, key);
 
+    private int Px(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        Native.StyleWindow(Handle, Theme.Dark, Theme.Bg, Theme.Text);
+    }
+
+    private Label MakeLabel(bool muted, float size = 9.5f, FontStyle style = FontStyle.Regular)
+    {
+        var l = new Label
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = false,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Font = Theme.UiFont(size, style),
+            UseMnemonic = false
+        };
+        (muted ? _mutedLabels : _titleLabels).Add(l);
+        return l;
+    }
+
+    private void Track(Control c, bool combo = false)
+    {
+        _nativeThemed.Add((c, combo));
+        c.HandleCreated += (_, _) => Native.ThemeControl(c, Theme.Dark, combo);
+        if (c.IsHandleCreated) Native.ThemeControl(c, Theme.Dark, combo);
+    }
+
+    private CardPanel Wrap(Control inner, int topPad, int hPad)
+    {
+        var w = new CardPanel
+        {
+            Radius = Px(8),
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, Px(4), 0, Px(4)),
+            Padding = new Padding(hPad, topPad, hPad, 0)
+        };
+        inner.Dock = DockStyle.Fill;
+        w.Controls.Add(inner);
+        inner.Enter += (_, _) => { w.Highlight = true; w.Invalidate(); };
+        inner.Leave += (_, _) => { w.Highlight = false; w.Invalidate(); };
+        _inputWrappers.Add(w);
+        return w;
+    }
+
     private void InitializeUI()
     {
-        Size = new Size(920, 650);
-        MinimumSize = new Size(840, 590);
+        var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+        MinimumSize = new Size(Math.Min(Px(1040), wa.Width), Math.Min(Px(760), wa.Height));
+        Size = new Size(Math.Min(Px(1120), wa.Width - Px(40)), Math.Min(Px(820), wa.Height - Px(40)));
         StartPosition = FormStartPosition.CenterScreen;
-        Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+        Font = Theme.UiFont(9.5f);
         Icon = CreateMonitorIcon();
+        DoubleBuffered = true;
 
-        var root = new TableLayoutPanel
+        _root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+        _root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Px(290)));
+        _root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        BuildSidebar();
+        BuildContent();
+
+        _root.Controls.Add(_sidebar, 0, 0);
+        _root.Controls.Add(_content, 1, 0);
+        Controls.Add(_root);
+    }
+
+    private void BuildSidebar()
+    {
+        _sidebar = new CardPanel
+        {
+            Radius = 0,
+            DrawBorder = false,
+            Dock = DockStyle.Fill,
+            Margin = Padding.Empty,
+            Padding = new Padding(Px(16), Px(14), Px(16), Px(16))
+        };
+
+        _lbPresets = new PresetListBox
         {
             Dock = DockStyle.Fill,
-            Padding = new Padding(12),
-            RowCount = 4,
-            ColumnCount = 1
+            IsActive = p => p != null && p.Id == _config.LastAppliedPresetId
         };
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 165));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 86));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
-
-        // 1. Connected Monitors
-        _grpMonitors = new GroupBox { Dock = DockStyle.Fill };
-        var monLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Padding = new Padding(8) };
-        monLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        monLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
-
-        _lvMonitors = new ListView
-        {
-            Dock = DockStyle.Fill,
-            View = View.Details,
-            FullRowSelect = true,
-            GridLines = false,
-            BorderStyle = BorderStyle.FixedSingle
-        };
-        for (int i = 0; i < 6; i++) _lvMonitors.Columns.Add("", i switch { 0 => 35, 1 => 230, 2 => 95, 3 => 130, 4 => 105, _ => 85 });
-
-        _btnRefreshMonitors = new Button { Dock = DockStyle.Top, Height = 34 };
-        _btnRefreshMonitors.Click += (_, _) => RefreshMonitorsList();
-
-        monLayout.Controls.Add(_lvMonitors, 0, 0);
-        monLayout.Controls.Add(_btnRefreshMonitors, 1, 0);
-        _grpMonitors.Controls.Add(monLayout);
-        root.Controls.Add(_grpMonitors, 0, 0);
-
-        // 2. Presets & Editor
-        var split = new SplitContainer { Dock = DockStyle.Fill, SplitterDistance = 280, FixedPanel = FixedPanel.Panel1 };
-
-        _grpPresets = new GroupBox { Dock = DockStyle.Fill };
-        var presetLeftLayout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, Padding = new Padding(8) };
-        presetLeftLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        presetLeftLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 80));
-
-        _lbPresets = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false, BorderStyle = BorderStyle.FixedSingle };
         _lbPresets.SelectedIndexChanged += (_, _) => LoadSelectedPresetToEditor();
+        Track(_lbPresets);
 
-        var btnPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(0, 4, 0, 0) };
-        _btnCapture = new Button { Width = 120, Height = 32 };
-        _btnCapture.Click += (_, _) => CaptureCurrentAsPreset();
-        _btnApply = new Button { Width = 120, Height = 32 };
+        var btnTable = new TableLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            Height = Px(3 * 48 + 8),
+            ColumnCount = 1,
+            RowCount = 3,
+            Padding = new Padding(0, Px(8), 0, 0)
+        };
+        for (int i = 0; i < 3; i++) btnTable.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(48)));
+
+        var btnMargin = new Padding(0, Px(4), 0, Px(4));
+        _btnApply = new ModernButton { Kind = BtnStyle.Primary, Dock = DockStyle.Fill, Margin = btnMargin };
         _btnApply.Click += async (_, _) => await ApplySelectedPresetAsync();
-        _btnDelete = new Button { Width = 120, Height = 32 };
+        _btnCapture = new ModernButton { Kind = BtnStyle.Secondary, Dock = DockStyle.Fill, Margin = btnMargin };
+        _btnCapture.Click += (_, _) => CaptureCurrentAsPreset();
+        _btnDelete = new ModernButton { Kind = BtnStyle.Danger, Dock = DockStyle.Fill, Margin = btnMargin };
         _btnDelete.Click += (_, _) => DeleteSelectedPreset();
+        btnTable.Controls.Add(_btnApply, 0, 0);
+        btnTable.Controls.Add(_btnCapture, 0, 1);
+        btnTable.Controls.Add(_btnDelete, 0, 2);
 
-        btnPanel.Controls.AddRange([_btnCapture, _btnApply, _btnDelete]);
-        presetLeftLayout.Controls.Add(_lbPresets, 0, 0);
-        presetLeftLayout.Controls.Add(btnPanel, 0, 1);
-        _grpPresets.Controls.Add(presetLeftLayout);
-        split.Panel1.Controls.Add(_grpPresets);
+        _titlePresets = MakeLabel(true, 8.5f, FontStyle.Bold);
+        _titlePresets.Dock = DockStyle.Top;
+        _titlePresets.Height = Px(30);
+        _titlePresets.Padding = new Padding(Px(4), 0, 0, 0);
 
-        _grpEditor = new GroupBox { Dock = DockStyle.Fill };
-        var edLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 5, Padding = new Padding(10) };
-        edLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 145));
-        edLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        edLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-        edLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-        edLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-        edLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        edLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        var header = new Panel { Dock = DockStyle.Top, Height = Px(54) };
+        var logo = new PictureBox
+        {
+            Image = CreateMonitorIcon().ToBitmap(),
+            SizeMode = PictureBoxSizeMode.Zoom,
+            Size = new Size(Px(30), Px(30)),
+            Location = new Point(Px(2), Px(8))
+        };
+        _lblBrand = MakeLabel(false, 13f, FontStyle.Bold);
+        _lblBrand.Dock = DockStyle.None;
+        _lblBrand.Location = new Point(Px(42), Px(8));
+        _lblBrand.Size = new Size(Px(210), Px(32));
+        _lblBrand.Text = "Monitor Switcher";
+        header.Controls.Add(logo);
+        header.Controls.Add(_lblBrand);
 
-        _lblName = new Label { TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill };
-        _txtPresetName = new TextBox { Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle };
-        edLayout.Controls.Add(_lblName, 0, 0);
-        edLayout.Controls.Add(_txtPresetName, 1, 0);
+        _sidebar.Controls.Add(_lbPresets);
+        _sidebar.Controls.Add(btnTable);
+        _sidebar.Controls.Add(_titlePresets);
+        _sidebar.Controls.Add(header);
+    }
 
-        _lblHotkey = new Label { TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill };
-        var hkPanel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Margin = new Padding(0) };
+    private void BuildContent()
+    {
+        _content = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 4,
+            Margin = Padding.Empty,
+            Padding = new Padding(Px(20))
+        };
+        _content.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(192)));
+        _content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        _content.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(132)));
+        _content.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(26)));
+
+        BuildMonitorsCard();
+        BuildEditorCard();
+        BuildSettingsCard();
+
+        _lblStatus = MakeLabel(true, 9f);
+        _lblStatus.Padding = new Padding(Px(4), 0, 0, 0);
+
+        _content.Controls.Add(_cardMonitors, 0, 0);
+        _content.Controls.Add(_cardEditor, 0, 1);
+        _content.Controls.Add(_cardSettings, 0, 2);
+        _content.Controls.Add(_lblStatus, 0, 3);
+    }
+
+    private CardPanel NewCard() => new()
+    {
+        Radius = Px(14),
+        Dock = DockStyle.Fill,
+        Margin = new Padding(0, 0, 0, Px(14)),
+        Padding = new Padding(Px(18), Px(12), Px(18), Px(12))
+    };
+
+    private void BuildMonitorsCard()
+    {
+        _cardMonitors = NewCard();
+
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(42)));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        var head = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+        head.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        head.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Px(130)));
+
+        _titleMonitors = MakeLabel(false, 11f, FontStyle.Bold);
+        _btnRefreshMonitors = new ModernButton
+        {
+            Kind = BtnStyle.Secondary,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, Px(4), 0, Px(6))
+        };
+        _btnRefreshMonitors.Click += (_, _) => RefreshMonitorsList();
+        head.Controls.Add(_titleMonitors, 0, 0);
+        head.Controls.Add(_btnRefreshMonitors, 1, 0);
+
+        _lvMonitors = new MonitorListView { Dock = DockStyle.Fill };
+        for (int i = 0; i < 6; i++) _lvMonitors.Columns.Add("", 100);
+        Track(_lvMonitors);
+
+        layout.Controls.Add(head, 0, 0);
+        layout.Controls.Add(_lvMonitors, 0, 1);
+        _cardMonitors.Controls.Add(layout);
+    }
+
+    private void BuildEditorCard()
+    {
+        _cardEditor = NewCard();
+
+        var edRoot = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
+        edRoot.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(38)));
+        edRoot.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        _titleEditor = MakeLabel(false, 11f, FontStyle.Bold);
+
+        var body = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
+        body.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 5, Margin = Padding.Empty };
+        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Px(118)));
+        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        fields.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(42)));
+        fields.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(42)));
+        fields.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(42)));
+        fields.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        fields.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(48)));
+
+        _lblName = MakeLabel(true);
+        _txtPresetName = new TextBox { BorderStyle = BorderStyle.None, Font = Theme.UiFont(9.5f) };
+        fields.Controls.Add(_lblName, 0, 0);
+        fields.Controls.Add(Wrap(_txtPresetName, Px(8), Px(10)), 1, 0);
+
+        _lblHotkey = MakeLabel(true);
+        var hkPanel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
         hkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        hkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
-        _txtHotkey = new TextBox { Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.FixedSingle };
+        hkPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Px(96)));
+        _txtHotkey = new TextBox { BorderStyle = BorderStyle.None, ReadOnly = true, ShortcutsEnabled = false, Font = Theme.UiFont(9.5f) };
         _txtHotkey.KeyDown += OnHotkeyBoxKeyDown;
-        _btnClearHk = new Button { Dock = DockStyle.Fill };
+        _btnClearHk = new ModernButton
+        {
+            Kind = BtnStyle.Secondary,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(Px(8), Px(4), 0, Px(4))
+        };
         _btnClearHk.Click += (_, _) =>
         {
             _pendingModifiers = 0;
@@ -179,181 +356,272 @@ public sealed class MainForm : Form
             _pendingHotkeyText = "";
             _txtHotkey.Text = "";
         };
-        hkPanel.Controls.Add(_txtHotkey, 0, 0);
+        hkPanel.Controls.Add(Wrap(_txtHotkey, Px(8), Px(10)), 0, 0);
         hkPanel.Controls.Add(_btnClearHk, 1, 0);
-        edLayout.Controls.Add(_lblHotkey, 0, 1);
-        edLayout.Controls.Add(hkPanel, 1, 1);
+        fields.Controls.Add(_lblHotkey, 0, 1);
+        fields.Controls.Add(hkPanel, 1, 1);
 
-        _lblPrimary = new Label { TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill };
-        _cmbPrimaryMonitor = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat };
-        edLayout.Controls.Add(_lblPrimary, 0, 2);
-        edLayout.Controls.Add(_cmbPrimaryMonitor, 1, 2);
+        _lblPrimary = MakeLabel(true);
+        _cmbPrimaryMonitor = new ModernComboBox
+        {
+            Font = Theme.UiFont(9.5f)
+        };
+        _cmbPrimaryMonitor.SelectedIndexChanged += (_, _) =>
+        {
+            if (_loadingEditor) return;
+            for (int i = 0; i < _editingMonitors.Count; i++)
+                _editingMonitors[i].IsPrimary = i == _cmbPrimaryMonitor.SelectedIndex;
+            _preview.Invalidate();
+        };
+        Track(_cmbPrimaryMonitor, combo: true);
+        fields.Controls.Add(_lblPrimary, 0, 2);
+        fields.Controls.Add(Wrap(_cmbPrimaryMonitor, Px(5), Px(6)), 1, 2);
 
-        _lblEnabledMonitors = new Label { TextAlign = ContentAlignment.TopLeft, Dock = DockStyle.Fill, Padding = new Padding(0, 4, 0, 0) };
-        _clbPresetMonitors = new CheckedListBox { Dock = DockStyle.Fill, CheckOnClick = true, BorderStyle = BorderStyle.FixedSingle };
-        edLayout.Controls.Add(_lblEnabledMonitors, 0, 3);
-        edLayout.Controls.Add(_clbPresetMonitors, 1, 3);
+        _lblEnabledMonitors = MakeLabel(true);
+        _lblEnabledMonitors.TextAlign = ContentAlignment.TopLeft;
+        _lblEnabledMonitors.Padding = new Padding(0, Px(10), 0, 0);
+        _flowMonitorToggles = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoScroll = true,
+            WrapContents = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            Margin = Padding.Empty,
+            Padding = new Padding(0, Px(2), 0, 0)
+        };
+        Track(_flowMonitorToggles);
+        fields.Controls.Add(_lblEnabledMonitors, 0, 3);
+        fields.Controls.Add(_flowMonitorToggles, 1, 3);
 
-        _btnSavePreset = new Button { Dock = DockStyle.Right, Width = 210, Height = 34 };
+        _btnSavePreset = new ModernButton
+        {
+            Kind = BtnStyle.Primary,
+            Dock = DockStyle.Right,
+            Width = Px(220),
+            Margin = new Padding(0, Px(6), 0, Px(2))
+        };
         _btnSavePreset.Click += (_, _) => SaveCurrentEditorToPreset();
-        edLayout.Controls.Add(_btnSavePreset, 1, 4);
+        var savePanel = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(0, Px(6), 0, Px(2)) };
+        savePanel.Controls.Add(_btnSavePreset);
+        fields.Controls.Add(savePanel, 1, 4);
 
-        _grpEditor.Controls.Add(edLayout);
-        split.Panel2.Controls.Add(_grpEditor);
-        root.Controls.Add(split, 0, 1);
+        _preview = new LayoutPreview { Dock = DockStyle.Fill, Margin = new Padding(Px(20), Px(4), 0, Px(4)) };
 
-        // 3. Global Settings
-        _grpSettings = new GroupBox { Dock = DockStyle.Fill };
-        var setFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(8, 4, 8, 4), WrapContents = true };
+        body.Controls.Add(fields, 0, 0);
+        body.Controls.Add(_preview, 1, 0);
 
-        _chkStagedApply = new CheckBox { AutoSize = true, Checked = _config.StagedApply, Margin = new Padding(3, 6, 3, 3) };
+        edRoot.Controls.Add(_titleEditor, 0, 0);
+        edRoot.Controls.Add(body, 0, 1);
+        _cardEditor.Controls.Add(edRoot);
+    }
+
+    private void BuildSettingsCard()
+    {
+        _cardSettings = NewCard();
+        _cardSettings.Margin = new Padding(0, 0, 0, Px(8));
+
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(30)));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        _titleSettings = MakeLabel(false, 11f, FontStyle.Bold);
+
+        var flow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            WrapContents = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            Margin = Padding.Empty
+        };
+
+        var toggleMargin = new Padding(0, Px(2), Px(26), Px(2));
+
+        _chkStagedApply = new ToggleSwitch { Checked = _config.StagedApply, Margin = toggleMargin };
         _chkStagedApply.CheckedChanged += (_, _) => { _config.StagedApply = _chkStagedApply.Checked; _config.Save(); };
 
-        _numStageDelay = new NumericUpDown
+        _numStageDelay = new Stepper
         {
-            Minimum = 100, Maximum = 3000, Increment = 50,
+            Minimum = 100,
+            Maximum = 3000,
+            Increment = 50,
+            Suffix = " ms",
             Value = Math.Clamp(_config.StageDelayMs, 100, 3000),
-            Width = 65, Margin = new Padding(0, 3, 15, 3), BorderStyle = BorderStyle.FixedSingle
+            Size = new Size(Px(132), Px(34)),
+            Margin = new Padding(0, Px(2), Px(26), Px(2))
         };
-        _numStageDelay.ValueChanged += (_, _) => { _config.StageDelayMs = (int)_numStageDelay.Value; _config.Save(); };
+        _numStageDelay.ValueChanged += (_, _) => { _config.StageDelayMs = _numStageDelay.Value; _config.Save(); };
 
-        _chkConfirmKeep = new CheckBox { AutoSize = true, Checked = _config.ConfirmBeforeKeep, Margin = new Padding(3, 6, 15, 3) };
+        _chkConfirmKeep = new ToggleSwitch { Checked = _config.ConfirmBeforeKeep, Margin = toggleMargin };
         _chkConfirmKeep.CheckedChanged += (_, _) => { _config.ConfirmBeforeKeep = _chkConfirmKeep.Checked; _config.Save(); };
 
-        _chkAutostart = new CheckBox { AutoSize = true, Checked = AutostartManager.IsEnabled(), Margin = new Padding(3, 6, 15, 3) };
+        _chkAutostart = new ToggleSwitch { Checked = AutostartManager.IsEnabled(), Margin = toggleMargin };
         _chkAutostart.CheckedChanged += (_, _) =>
         {
             AutostartManager.SetEnabled(_chkAutostart.Checked);
             RebuildTrayMenu();
         };
 
-        _lblLanguage = new Label { AutoSize = true, Margin = new Padding(3, 7, 3, 3) };
-        _cmbLanguage = new ComboBox { Width = 110, DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, Margin = new Padding(0, 3, 15, 3) };
         string[] langCodes = ["en", "ru", "zh", "de", "fr", "es", "pt", "ro"];
+        _lblLanguage = MakeLabel(true);
+        _lblLanguage.Dock = DockStyle.None;
+        _lblLanguage.Size = new Size(Px(84), Px(34));
+        _lblLanguage.Margin = new Padding(0, Px(2), 0, Px(2));
+        _cmbLanguage = new ModernComboBox { Font = Theme.UiFont(9.5f) };
         _cmbLanguage.Items.AddRange(["English", "Русский", "中文", "Deutsch", "Français", "Español", "Português", "Română"]);
         _cmbLanguage.SelectedIndex = Math.Max(0, Array.IndexOf(langCodes, _config.Language));
         _cmbLanguage.SelectedIndexChanged += (_, _) =>
         {
+            if (_suppressSettingsEvents) return;
             _config.Language = langCodes[Math.Clamp(_cmbLanguage.SelectedIndex, 0, langCodes.Length - 1)];
             _config.Save();
             ApplyLocalization();
             RefreshMonitorsList();
             RebuildTrayMenu();
         };
+        Track(_cmbLanguage, combo: true);
+        var langWrap = Wrap(_cmbLanguage, Px(5), Px(6));
+        langWrap.Dock = DockStyle.None;
+        langWrap.Size = new Size(Px(150), Px(34));
+        langWrap.Margin = new Padding(0, Px(2), Px(26), Px(2));
 
-        _lblTheme = new Label { AutoSize = true, Margin = new Padding(3, 7, 3, 3) };
-        _cmbTheme = new ComboBox { Width = 95, DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, Margin = new Padding(0, 3, 3, 3) };
+        _lblTheme = MakeLabel(true);
+        _lblTheme.Dock = DockStyle.None;
+        _lblTheme.Size = new Size(Px(70), Px(34));
+        _lblTheme.Margin = new Padding(0, Px(2), 0, Px(2));
+        _cmbTheme = new ModernComboBox { Font = Theme.UiFont(9.5f) };
         _cmbTheme.Items.AddRange(["Dark", "Light"]);
         _cmbTheme.SelectedIndex = _config.Theme == "light" ? 1 : 0;
         _cmbTheme.SelectedIndexChanged += (_, _) =>
         {
+            if (_suppressSettingsEvents) return;
             _config.Theme = _cmbTheme.SelectedIndex == 1 ? "light" : "dark";
             _config.Save();
             ApplyTheme();
         };
+        Track(_cmbTheme, combo: true);
+        var themeWrap = Wrap(_cmbTheme, Px(5), Px(6));
+        themeWrap.Dock = DockStyle.None;
+        themeWrap.Size = new Size(Px(130), Px(34));
+        themeWrap.Margin = new Padding(0, Px(2), 0, Px(2));
 
-        setFlow.Controls.AddRange([_chkStagedApply, _numStageDelay, _chkConfirmKeep, _chkAutostart, _lblLanguage, _cmbLanguage, _lblTheme, _cmbTheme]);
-        _grpSettings.Controls.Add(setFlow);
-        root.Controls.Add(_grpSettings, 0, 2);
+        flow.Controls.Add(_chkStagedApply);
+        flow.Controls.Add(_numStageDelay);
+        flow.Controls.Add(_chkConfirmKeep);
+        flow.Controls.Add(_chkAutostart);
+        flow.Controls.Add(_lblLanguage);
+        flow.Controls.Add(langWrap);
+        flow.Controls.Add(_lblTheme);
+        flow.Controls.Add(themeWrap);
 
-        // 4. Status Bar
-        _lblStatus = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
-        root.Controls.Add(_lblStatus, 0, 3);
-
-        Controls.Add(root);
+        layout.Controls.Add(_titleSettings, 0, 0);
+        layout.Controls.Add(flow, 0, 1);
+        _cardSettings.Controls.Add(layout);
     }
 
     private void ApplyLocalization()
     {
-        Text = T("WindowTitle");
-        _grpMonitors.Text = T("ConnectedMonitors");
-        _btnRefreshMonitors.Text = T("Refresh");
-        _lvMonitors.Columns[0].Text = T("ColIndex");
-        _lvMonitors.Columns[1].Text = T("ColMonitor");
-        _lvMonitors.Columns[2].Text = T("ColStatus");
-        _lvMonitors.Columns[3].Text = T("ColResolution");
-        _lvMonitors.Columns[4].Text = T("ColPosition");
-        _lvMonitors.Columns[5].Text = T("ColPrimary");
+        _suppressSettingsEvents = true;
+        try
+        {
+            Text = T("WindowTitle");
 
-        _grpPresets.Text = T("Presets");
-        _btnCapture.Text = T("FromCurrent");
-        _btnApply.Text = T("Apply");
-        _btnDelete.Text = T("Delete");
+            _titlePresets.Text = T("Presets").ToUpperInvariant();
+            _btnCapture.Text = T("FromCurrent");
+            _btnApply.Text = T("Apply");
+            _btnDelete.Text = T("Delete");
 
-        _grpEditor.Text = T("PresetEditor");
-        _lblName.Text = T("Name");
-        _lblHotkey.Text = T("Hotkey");
-        _txtHotkey.PlaceholderText = T("HotkeyPlaceholder");
-        _btnClearHk.Text = T("Clear");
-        _lblPrimary.Text = T("PrimaryMonitor");
-        _lblEnabledMonitors.Text = T("EnabledMonitors");
-        _btnSavePreset.Text = T("SavePreset");
+            _titleMonitors.Text = T("ConnectedMonitors");
+            _btnRefreshMonitors.Text = T("Refresh");
+            _lvMonitors.Columns[0].Text = T("ColIndex");
+            _lvMonitors.Columns[1].Text = T("ColMonitor");
+            _lvMonitors.Columns[2].Text = T("ColStatus");
+            _lvMonitors.Columns[3].Text = T("ColResolution");
+            _lvMonitors.Columns[4].Text = T("ColPosition");
+            _lvMonitors.Columns[5].Text = T("ColPrimary");
 
-        _grpSettings.Text = T("Settings");
-        _chkStagedApply.Text = T("StagedApply");
-        _chkConfirmKeep.Text = T("ConfirmKeep");
-        _chkAutostart.Text = T("Autostart");
-        _lblLanguage.Text = T("Language");
-        _lblTheme.Text = T("Theme");
+            _titleEditor.Text = T("PresetEditor");
+            _lblName.Text = T("Name");
+            _lblHotkey.Text = T("Hotkey");
+            _txtHotkey.PlaceholderText = T("HotkeyPlaceholder");
+            _btnClearHk.Text = T("Clear");
+            _lblPrimary.Text = T("PrimaryMonitor");
+            _lblEnabledMonitors.Text = T("EnabledMonitors");
+            _btnSavePreset.Text = T("SavePreset");
 
-        int themeIdx = _cmbTheme.SelectedIndex;
-        _cmbTheme.Items[0] = T("ThemeDark");
-        _cmbTheme.Items[1] = T("ThemeLight");
-        _cmbTheme.SelectedIndex = themeIdx;
+            _titleSettings.Text = T("Settings");
+            _chkStagedApply.Text = T("StagedApply");
+            _chkConfirmKeep.Text = T("ConfirmKeep");
+            _chkAutostart.Text = T("Autostart");
+            _lblLanguage.Text = T("Language");
+            _lblTheme.Text = T("Theme");
 
-        _lblStatus.Text = T("ReadyTray");
+            int themeIdx = _cmbTheme.SelectedIndex;
+            _cmbTheme.Items[0] = T("ThemeDark");
+            _cmbTheme.Items[1] = T("ThemeLight");
+            _cmbTheme.SelectedIndex = themeIdx;
+
+            _lblStatus.Text = T("ReadyTray");
+        }
+        finally
+        {
+            _suppressSettingsEvents = false;
+        }
     }
 
     private void ApplyTheme()
     {
-        bool dark = _config.Theme != "light";
-        Color bg = dark ? Color.FromArgb(24, 26, 31) : Color.FromArgb(245, 247, 250);
-        Color surface = dark ? Color.FromArgb(33, 36, 43) : Color.White;
-        Color fg = dark ? Color.FromArgb(235, 238, 245) : Color.FromArgb(28, 32, 38);
-        Color mutedFg = dark ? Color.FromArgb(160, 168, 182) : Color.FromArgb(100, 108, 120);
-        Color accent = Color.FromArgb(0, 122, 204);
-        Color btnBg = dark ? Color.FromArgb(48, 52, 62) : Color.FromArgb(230, 234, 240);
-        Color border = dark ? Color.FromArgb(58, 62, 74) : Color.FromArgb(208, 214, 222);
+        Theme.Set(_config.Theme != "light");
 
-        BackColor = bg;
-        ForeColor = fg;
+        BackColor = Theme.Bg;
+        ForeColor = Theme.Text;
+        _root.BackColor = Theme.Bg;
+        _content.BackColor = Theme.Bg;
+        _sidebar.BackColor = Theme.Sidebar;
 
-        foreach (var grp in new[] { _grpMonitors, _grpPresets, _grpEditor, _grpSettings })
+        foreach (var card in new[] { _cardMonitors, _cardEditor, _cardSettings })
+            card.BackColor = Theme.Card;
+        foreach (var w in _inputWrappers)
+            w.BackColor = Theme.Input;
+
+        foreach (var tb in new[] { _txtPresetName, _txtHotkey })
         {
-            grp.ForeColor = fg;
-            grp.BackColor = bg;
+            tb.BackColor = Theme.Input;
+            tb.ForeColor = Theme.Text;
+        }
+        foreach (var cmb in new[] { _cmbPrimaryMonitor, _cmbLanguage, _cmbTheme })
+        {
+            cmb.BackColor = Theme.Input;
+            cmb.ForeColor = Theme.Text;
         }
 
-        foreach (var list in new Control[] { _lvMonitors, _lbPresets, _clbPresetMonitors, _txtPresetName, _txtHotkey, _cmbPrimaryMonitor, _cmbLanguage, _cmbTheme, _numStageDelay })
-        {
-            list.BackColor = surface;
-            list.ForeColor = fg;
-        }
+        _lbPresets.BackColor = Theme.Sidebar;
+        _lbPresets.ForeColor = Theme.Text;
+        _lvMonitors.BackColor = Theme.Card;
+        _lvMonitors.ForeColor = Theme.Text;
+        _flowMonitorToggles.BackColor = Theme.Card;
 
-        foreach (var btn in new[] { _btnRefreshMonitors, _btnCapture, _btnDelete, _btnClearHk })
-        {
-            btn.FlatStyle = FlatStyle.Flat;
-            btn.BackColor = btnBg;
-            btn.ForeColor = fg;
-            btn.FlatAppearance.BorderColor = border;
-            btn.FlatAppearance.BorderSize = 1;
-            btn.Cursor = Cursors.Hand;
-        }
+        foreach (var l in _titleLabels) l.ForeColor = Theme.Text;
+        foreach (var l in _mutedLabels) l.ForeColor = Theme.Muted;
 
-        foreach (var primaryBtn in new[] { _btnApply, _btnSavePreset })
-        {
-            primaryBtn.FlatStyle = FlatStyle.Flat;
-            primaryBtn.BackColor = accent;
-            primaryBtn.ForeColor = Color.White;
-            primaryBtn.FlatAppearance.BorderSize = 0;
-            primaryBtn.Cursor = Cursors.Hand;
-        }
+        _trayMenu.BackColor = Theme.Card;
+        _trayMenu.ForeColor = Theme.Text;
 
-        _lblStatus.ForeColor = mutedFg;
+        foreach (var (c, combo) in _nativeThemed)
+            if (c.IsHandleCreated) Native.ThemeControl(c, Theme.Dark, combo);
+        if (IsHandleCreated) Native.StyleWindow(Handle, Theme.Dark, Theme.Bg, Theme.Text);
+
+        InvalidateTree(this);
+    }
+
+    private static void InvalidateTree(Control c)
+    {
+        c.Invalidate();
+        foreach (Control child in c.Controls) InvalidateTree(child);
     }
 
     private void RefreshMonitorsList()
     {
+        _lvMonitors.BeginUpdate();
         _lvMonitors.Items.Clear();
         try
         {
@@ -361,7 +629,7 @@ public sealed class MainForm : Form
             for (int i = 0; i < monitors.Count; i++)
             {
                 var m = monitors[i];
-                var item = new ListViewItem((i + 1).ToString());
+                var item = new ListViewItem((i + 1).ToString()) { Tag = (m.IsActive, m.IsPrimary) };
                 item.SubItems.Add(m.FriendlyName);
                 item.SubItems.Add(m.IsActive ? T("Active") : T("Disabled"));
                 item.SubItems.Add(m.IsActive ? $"{m.Width}x{m.Height} @{m.RefreshRateHz}Hz" : "—");
@@ -374,19 +642,56 @@ public sealed class MainForm : Form
         {
             SetStatus($"{T("Error")}: {ex.Message}");
         }
+        finally
+        {
+            _lvMonitors.EndUpdate();
+            _lvMonitors.FitColumns();
+        }
     }
 
     private void RefreshPresetsList()
     {
         int prevIdx = _lbPresets.SelectedIndex;
+        _lbPresets.BeginUpdate();
         _lbPresets.Items.Clear();
         foreach (var p in _config.Presets)
-        {
-            string hk = string.IsNullOrEmpty(p.HotkeyText) ? "" : $" [{p.HotkeyText}]";
-            _lbPresets.Items.Add($"{p.Name}{hk}");
-        }
+            _lbPresets.Items.Add(p);
+        _lbPresets.EndUpdate();
+
         if (_lbPresets.Items.Count > 0)
             _lbPresets.SelectedIndex = Math.Clamp(prevIdx, 0, _lbPresets.Items.Count - 1);
+        else
+            ClearEditor();
+    }
+
+    private void ClearEditor()
+    {
+        _loadingEditor = true;
+        try
+        {
+            _txtPresetName.Text = "";
+            _txtHotkey.Text = "";
+            _pendingModifiers = 0;
+            _pendingKey = 0;
+            _pendingHotkeyText = "";
+            _editingMonitors = new List<PresetMonitorConfig>();
+            ClearToggles();
+            _cmbPrimaryMonitor.Items.Clear();
+            _preview.SetMonitors(null);
+        }
+        finally
+        {
+            _loadingEditor = false;
+        }
+    }
+
+    private void ClearToggles()
+    {
+        foreach (var c in _flowMonitorToggles.Controls.Cast<Control>().ToList())
+        {
+            _flowMonitorToggles.Controls.Remove(c);
+            c.Dispose();
+        }
     }
 
     private void CaptureCurrentAsPreset()
@@ -415,42 +720,77 @@ public sealed class MainForm : Form
     private void LoadSelectedPresetToEditor()
     {
         int idx = _lbPresets.SelectedIndex;
-        if (idx < 0 || idx >= _config.Presets.Count) return;
+        if (idx < 0 || idx >= _config.Presets.Count)
+        {
+            ClearEditor();
+            return;
+        }
 
         var preset = _config.Presets[idx];
-        _txtPresetName.Text = preset.Name;
-        _pendingModifiers = preset.HotkeyModifiers;
-        _pendingKey = preset.HotkeyKey;
-        _pendingHotkeyText = preset.HotkeyText;
-        _txtHotkey.Text = preset.HotkeyText;
 
-        _editingMonitors = preset.Monitors.Select(m => new PresetMonitorConfig
+        _loadingEditor = true;
+        try
         {
-            DevicePath = m.DevicePath,
-            FriendlyName = m.FriendlyName,
-            TargetId = m.TargetId,
-            Enabled = m.Enabled,
-            IsPrimary = m.IsPrimary,
-            PosX = m.PosX,
-            PosY = m.PosY,
-            Width = m.Width,
-            Height = m.Height,
-            RefreshRateHz = m.RefreshRateHz
-        }).ToList();
+            _txtPresetName.Text = preset.Name;
+            _pendingModifiers = preset.HotkeyModifiers;
+            _pendingKey = preset.HotkeyKey;
+            _pendingHotkeyText = preset.HotkeyText;
+            _txtHotkey.Text = preset.HotkeyText;
 
-        _clbPresetMonitors.Items.Clear();
-        _cmbPrimaryMonitor.Items.Clear();
+            _editingMonitors = preset.Monitors.Select(m => new PresetMonitorConfig
+            {
+                DevicePath = m.DevicePath,
+                FriendlyName = m.FriendlyName,
+                TargetId = m.TargetId,
+                Enabled = m.Enabled,
+                IsPrimary = m.IsPrimary,
+                PosX = m.PosX,
+                PosY = m.PosY,
+                Width = m.Width,
+                Height = m.Height,
+                RefreshRateHz = m.RefreshRateHz
+            }).ToList();
 
-        int primaryIdx = 0;
-        for (int i = 0; i < _editingMonitors.Count; i++)
-        {
-            var m = _editingMonitors[i];
-            _clbPresetMonitors.Items.Add($"{i + 1}. {m.FriendlyName}", m.Enabled);
-            _cmbPrimaryMonitor.Items.Add($"{i + 1}. {m.FriendlyName}");
-            if (m.IsPrimary) primaryIdx = i;
+            _flowMonitorToggles.SuspendLayout();
+            ClearToggles();
+            _cmbPrimaryMonitor.Items.Clear();
+
+            int primaryIdx = 0;
+            for (int i = 0; i < _editingMonitors.Count; i++)
+            {
+                var m = _editingMonitors[i];
+
+                var toggle = new ToggleSwitch
+                {
+                    Text = $"{i + 1}. {m.FriendlyName}",
+                    Checked = m.Enabled,
+                    Tag = i,
+                    Margin = new Padding(0, Px(3), Px(22), Px(3))
+                };
+                toggle.CheckedChanged += (_, _) =>
+                {
+                    if (_loadingEditor) return;
+                    int k = (int)toggle.Tag!;
+                    if (k >= 0 && k < _editingMonitors.Count)
+                        _editingMonitors[k].Enabled = toggle.Checked;
+                    _preview.Invalidate();
+                };
+                _flowMonitorToggles.Controls.Add(toggle);
+
+                _cmbPrimaryMonitor.Items.Add($"{i + 1}. {m.FriendlyName}");
+                if (m.IsPrimary) primaryIdx = i;
+            }
+            _flowMonitorToggles.ResumeLayout();
+
+            if (_cmbPrimaryMonitor.Items.Count > 0)
+                _cmbPrimaryMonitor.SelectedIndex = primaryIdx;
+
+            _preview.SetMonitors(_editingMonitors);
         }
-        if (_cmbPrimaryMonitor.Items.Count > 0)
-            _cmbPrimaryMonitor.SelectedIndex = primaryIdx;
+        finally
+        {
+            _loadingEditor = false;
+        }
     }
 
     private void SaveCurrentEditorToPreset()
@@ -464,9 +804,9 @@ public sealed class MainForm : Form
         preset.HotkeyKey = _pendingKey;
         preset.HotkeyText = _pendingHotkeyText;
 
-        for (int i = 0; i < _editingMonitors.Count && i < _clbPresetMonitors.Items.Count; i++)
+        for (int i = 0; i < _editingMonitors.Count && i < _flowMonitorToggles.Controls.Count; i++)
         {
-            _editingMonitors[i].Enabled = _clbPresetMonitors.GetItemChecked(i);
+            _editingMonitors[i].Enabled = ((ToggleSwitch)_flowMonitorToggles.Controls[i]).Checked;
             _editingMonitors[i].IsPrimary = (_cmbPrimaryMonitor.SelectedIndex == i);
         }
 
@@ -587,6 +927,7 @@ public sealed class MainForm : Form
             _config.Save();
             RebuildTrayMenu();
             RefreshMonitorsList();
+            _lbPresets.Invalidate();
             SetStatus(string.Format(T("PresetApplied"), preset.Name));
         }
         finally
@@ -600,24 +941,56 @@ public sealed class MainForm : Form
         using var dlg = new Form
         {
             Text = T("ConfirmTitle"),
-            Size = new Size(340, 145),
+            ClientSize = new Size(Px(420), Px(176)),
             FormBorderStyle = FormBorderStyle.FixedDialog,
             StartPosition = FormStartPosition.CenterScreen,
             TopMost = true,
             MaximizeBox = false,
-            MinimizeBox = false
+            MinimizeBox = false,
+            ShowInTaskbar = false,
+            BackColor = Theme.Card,
+            ForeColor = Theme.Text,
+            Font = Theme.UiFont(9.5f)
         };
+        dlg.HandleCreated += (_, _) => Native.StyleWindow(dlg.Handle, Theme.Dark, Theme.Card, Theme.Text);
 
         int secondsLeft = 10;
         var lbl = new Label
         {
             Text = string.Format(T("ConfirmPrompt"), presetName, secondsLeft),
-            Dock = DockStyle.Top,
-            Height = 55,
-            TextAlign = ContentAlignment.MiddleCenter
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleCenter,
+            Font = Theme.UiFont(10.5f),
+            Padding = new Padding(Px(18)),
+            UseMnemonic = false
         };
-        var btnKeep = new Button { Text = T("Keep"), DialogResult = DialogResult.OK, Left = 60, Top = 65, Width = 100 };
-        var btnRevert = new Button { Text = T("Revert"), DialogResult = DialogResult.Cancel, Left = 175, Top = 65, Width = 100 };
+
+        var btnKeep = new ModernButton
+        {
+            Text = T("Keep"),
+            Kind = BtnStyle.Primary,
+            DialogResult = DialogResult.OK,
+            Size = new Size(Px(130), Px(40)),
+            Margin = new Padding(Px(10), 0, 0, 0)
+        };
+        var btnRevert = new ModernButton
+        {
+            Text = T("Revert"),
+            Kind = BtnStyle.Secondary,
+            DialogResult = DialogResult.Cancel,
+            Size = new Size(Px(130), Px(40)),
+            Margin = new Padding(0)
+        };
+
+        var bar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            Height = Px(68),
+            FlowDirection = FlowDirection.RightToLeft,
+            Padding = new Padding(Px(18), Px(12), Px(18), Px(12))
+        };
+        bar.Controls.Add(btnKeep);
+        bar.Controls.Add(btnRevert);
 
         var timer = new System.Windows.Forms.Timer { Interval = 1000 };
         timer.Tick += (_, _) =>
@@ -634,9 +1007,11 @@ public sealed class MainForm : Form
                 lbl.Text = string.Format(T("ConfirmPrompt"), presetName, secondsLeft);
             }
         };
+        dlg.FormClosed += (_, _) => timer.Dispose();
         timer.Start();
 
-        dlg.Controls.AddRange([lbl, btnKeep, btnRevert]);
+        dlg.Controls.Add(lbl);
+        dlg.Controls.Add(bar);
         dlg.AcceptButton = btnKeep;
         dlg.CancelButton = btnRevert;
         return dlg.ShowDialog(this) == DialogResult.OK;
@@ -729,9 +1104,9 @@ public sealed class MainForm : Form
         using var g = Graphics.FromImage(bmp);
         g.Clear(Color.Transparent);
 
-        using var borderPen = new Pen(Color.FromArgb(0, 120, 215), 2.5f);
+        using var borderPen = new Pen(Color.FromArgb(91, 127, 255), 2.5f);
         using var fillBrush = new SolidBrush(Color.FromArgb(30, 30, 35));
-        using var accentBrush = new SolidBrush(Color.FromArgb(0, 160, 255));
+        using var accentBrush = new SolidBrush(Color.FromArgb(140, 165, 255));
 
         g.FillRectangle(fillBrush, 3, 5, 26, 18);
         g.DrawRectangle(borderPen, 3, 5, 26, 18);
