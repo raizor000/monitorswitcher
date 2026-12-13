@@ -57,6 +57,9 @@ public sealed class MainForm : Form
     private Stepper _numStageDelay = null!;
     private ComboBox _cmbLanguage = null!;
     private ComboBox _cmbTheme = null!;
+    private ModernButton _btnCheckUpdates = null!;
+    private ModernButton _btnExportPresets = null!;
+    private ModernButton _btnImportPresets = null!;
 
     private uint _pendingModifiers;
     private uint _pendingKey;
@@ -502,7 +505,31 @@ public sealed class MainForm : Form
         var themeWrap = Wrap(_cmbTheme, Px(5), Px(6));
         themeWrap.Dock = DockStyle.None;
         themeWrap.Size = new Size(Px(130), Px(34));
-        themeWrap.Margin = new Padding(0, Px(2), 0, Px(2));
+        themeWrap.Margin = new Padding(0, Px(2), Px(18), Px(2));
+
+        _btnCheckUpdates = new ModernButton
+        {
+            Size = new Size(Px(165), Px(34)),
+            Margin = new Padding(0, Px(2), Px(10), Px(2)),
+            Font = Theme.UiFont(9f)
+        };
+        _btnCheckUpdates.Click += async (_, _) => await CheckForUpdatesAsync();
+
+        _btnExportPresets = new ModernButton
+        {
+            Size = new Size(Px(140), Px(34)),
+            Margin = new Padding(0, Px(2), Px(10), Px(2)),
+            Font = Theme.UiFont(9f)
+        };
+        _btnExportPresets.Click += (_, _) => ExportPresets();
+
+        _btnImportPresets = new ModernButton
+        {
+            Size = new Size(Px(140), Px(34)),
+            Margin = new Padding(0, Px(2), 0, Px(2)),
+            Font = Theme.UiFont(9f)
+        };
+        _btnImportPresets.Click += (_, _) => ImportPresets();
 
         flow.Controls.Add(_chkStagedApply);
         flow.Controls.Add(_numStageDelay);
@@ -512,6 +539,9 @@ public sealed class MainForm : Form
         flow.Controls.Add(langWrap);
         flow.Controls.Add(_lblTheme);
         flow.Controls.Add(themeWrap);
+        flow.Controls.Add(_btnCheckUpdates);
+        flow.Controls.Add(_btnExportPresets);
+        flow.Controls.Add(_btnImportPresets);
 
         layout.Controls.Add(_titleSettings, 0, 0);
         layout.Controls.Add(flow, 0, 1);
@@ -554,6 +584,9 @@ public sealed class MainForm : Form
             _chkAutostart.Text = T("Autostart");
             _lblLanguage.Text = T("Language");
             _lblTheme.Text = T("Theme");
+            _btnCheckUpdates.Text = T("CheckUpdates");
+            _btnExportPresets.Text = T("ExportPresets");
+            _btnImportPresets.Text = T("ImportPresets");
 
             int themeIdx = _cmbTheme.SelectedIndex;
             _cmbTheme.Items[0] = T("ThemeDark");
@@ -1096,6 +1129,111 @@ public sealed class MainForm : Form
         _hotkeyManager.Dispose();
         _trayIcon.Dispose();
         base.OnFormClosing(e);
+    }
+
+    private void ExportPresets()
+    {
+        using var dlg = new SaveFileDialog
+        {
+            Filter = "JSON files (*.json)|*.json",
+            FileName = "monitorswitcher-presets.json"
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+        string json = System.Text.Json.JsonSerializer.Serialize(_config.Presets, new System.Text.Json.JsonSerializerOptions
+        {
+            WriteIndented = true
+        });
+        File.WriteAllText(dlg.FileName, json);
+        MessageBox.Show(this, T("ExportSuccess"), "Monitor Switcher", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
+    private void ImportPresets()
+    {
+        using var dlg = new OpenFileDialog
+        {
+            Filter = "JSON files (*.json)|*.json"
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+        try
+        {
+            string json = File.ReadAllText(dlg.FileName);
+            var imported = System.Text.Json.JsonSerializer.Deserialize<List<DisplayPreset>>(json);
+            if (imported == null || imported.Count == 0)
+            {
+                MessageBox.Show(this, string.Format(T("ImportFailed"), "Empty file"), T("Error"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            foreach (var p in imported)
+            {
+                if (string.IsNullOrWhiteSpace(p.Id) || _config.Presets.Any(x => x.Id == p.Id))
+                {
+                    p.Id = Guid.NewGuid().ToString("N");
+                }
+                _config.Presets.Add(p);
+            }
+
+            _config.Save();
+            RefreshPresetsList();
+            RegisterAllHotkeys();
+            RebuildTrayMenu();
+            MessageBox.Show(this, string.Format(T("ImportSuccess"), imported.Count), "Monitor Switcher", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, string.Format(T("ImportFailed"), ex.Message), T("Error"), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private async Task CheckForUpdatesAsync()
+    {
+        _btnCheckUpdates.Enabled = false;
+        _btnCheckUpdates.Text = T("CheckingUpdates");
+        try
+        {
+            var res = await UpdateChecker.CheckAsync();
+            if (res.HasUpdate)
+            {
+                var answer = MessageBox.Show(
+                    this,
+                    string.Format(T("UpdateAvailable"), res.LatestVersion, res.CurrentVersion),
+                    "Monitor Switcher",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Information);
+                if (answer == DialogResult.Yes && !string.IsNullOrEmpty(res.ReleaseUrl))
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(res.ReleaseUrl)
+                    {
+                        UseShellExecute = true
+                    });
+                }
+            }
+            else
+            {
+                MessageBox.Show(
+                    this,
+                    string.Format(T("UpToDate"), res.CurrentVersion),
+                    "Monitor Switcher",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                this,
+                string.Format(T("UpdateCheckFailed"), ex.Message),
+                T("Error"),
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            _btnCheckUpdates.Text = T("CheckUpdates");
+            _btnCheckUpdates.Enabled = true;
+        }
     }
 
     private static Icon CreateMonitorIcon()

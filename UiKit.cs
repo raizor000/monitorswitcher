@@ -605,6 +605,15 @@ internal sealed class MonitorListView : ListView
 internal sealed class LayoutPreview : Control
 {
     private IList<PresetMonitorConfig>? _monitors;
+    private PresetMonitorConfig? _dragging;
+    private Point _dragMouseStart;
+    private int _dragMonStartX;
+    private int _dragMonStartY;
+    private float _dragScale = 1f;
+    private readonly List<(PresetMonitorConfig Mon, RectangleF Rect)> _hitRects = new();
+    private float _lastScale = 1f;
+
+    public event EventHandler? LayoutChanged;
 
     public LayoutPreview()
     {
@@ -615,7 +624,85 @@ internal sealed class LayoutPreview : Control
     public void SetMonitors(IList<PresetMonitorConfig>? monitors)
     {
         _monitors = monitors;
+        _dragging = null;
         Invalidate();
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left || _monitors == null) return;
+
+        for (int i = _hitRects.Count - 1; i >= 0; i--)
+        {
+            if (_hitRects[i].Rect.Contains(e.Location))
+            {
+                _dragging = _hitRects[i].Mon;
+                _dragMouseStart = e.Location;
+                _dragMonStartX = _dragging.PosX;
+                _dragMonStartY = _dragging.PosY;
+                _dragScale = Math.Max(0.01f, _lastScale);
+                Capture = true;
+                Cursor = Cursors.SizeAll;
+                break;
+            }
+        }
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (_dragging != null && _monitors != null)
+        {
+            int newX = _dragMonStartX + (int)Math.Round((e.X - _dragMouseStart.X) / _dragScale);
+            int newY = _dragMonStartY + (int)Math.Round((e.Y - _dragMouseStart.Y) / _dragScale);
+
+            const int snap = 45;
+            foreach (var other in _monitors)
+            {
+                if (other == _dragging || !other.Enabled) continue;
+
+                if (Math.Abs(newX - (other.PosX + (int)other.Width)) < snap) newX = other.PosX + (int)other.Width;
+                else if (Math.Abs((newX + (int)_dragging.Width) - other.PosX) < snap) newX = other.PosX - (int)_dragging.Width;
+                else if (Math.Abs(newX - other.PosX) < snap) newX = other.PosX;
+
+                if (Math.Abs(newY - (other.PosY + (int)other.Height)) < snap) newY = other.PosY + (int)other.Height;
+                else if (Math.Abs((newY + (int)_dragging.Height) - other.PosY) < snap) newY = other.PosY - (int)_dragging.Height;
+                else if (Math.Abs(newY - other.PosY) < snap) newY = other.PosY;
+            }
+
+            if (_dragging.PosX != newX || _dragging.PosY != newY)
+            {
+                _dragging.PosX = newX;
+                _dragging.PosY = newY;
+                Invalidate();
+            }
+            return;
+        }
+
+        bool over = false;
+        for (int i = _hitRects.Count - 1; i >= 0; i--)
+        {
+            if (_hitRects[i].Rect.Contains(e.Location))
+            {
+                over = true;
+                break;
+            }
+        }
+        Cursor = over ? Cursors.SizeAll : Cursors.Default;
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (_dragging != null)
+        {
+            _dragging = null;
+            Capture = false;
+            Cursor = Cursors.Default;
+            Invalidate();
+            LayoutChanged?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -629,6 +716,7 @@ internal sealed class LayoutPreview : Control
         Gfx.Fill(g, Theme.Input, box, 10 * s);
         Gfx.Stroke(g, Theme.Border, box, 10 * s);
 
+        _hitRects.Clear();
         if (_monitors == null) return;
 
         var shown = new List<(int Index, PresetMonitorConfig Mon)>();
@@ -649,6 +737,7 @@ internal sealed class LayoutPreview : Control
         float pad = 22 * s;
         float scale = Math.Min((Width - 2 * pad) / totalW, (Height - 2 * pad) / totalH);
         if (scale <= 0) return;
+        _lastScale = scale;
 
         float ox = (Width - totalW * scale) / 2f - minX * scale;
         float oy = (Height - totalH * scale) / 2f - minY * scale;
@@ -658,6 +747,7 @@ internal sealed class LayoutPreview : Control
             var r = new RectangleF(ox + mon.PosX * scale, oy + mon.PosY * scale, mon.Width * scale, mon.Height * scale);
             r.Inflate(-2 * s, -2 * s);
             if (r.Width < 4 || r.Height < 4) continue;
+            _hitRects.Add((mon, r));
 
             float radius = Math.Min(8 * s, Math.Min(r.Width, r.Height) / 4f);
             if (mon.IsPrimary)
